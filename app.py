@@ -227,6 +227,9 @@ with st.sidebar:
     file = st.file_uploader("Upload a graph image",
                             type=["png", "jpg", "jpeg", "gif", "tif", "tiff"])
     dl_slot = st.container()
+    wide = st.toggle("Wide image (controls below the image)", value=False,
+                     help="Gives the graph the full page width. "
+                          "You can also collapse this sidebar with the « arrow.")
     with st.expander("How to use", expanded=file is None):
         st.markdown(
             "1. **Upload** an image of a graph.\n"
@@ -256,7 +259,10 @@ ids = [d["id"] for d in datasets]
 if st.session_state.get("active_id") not in ids:
     st.session_state.active_id = ids[0]
 
-left, right = st.columns([3, 2], gap="large")
+if wide:
+    left, right = st.container(), st.container()  # image on top, controls below
+else:
+    left, right = st.columns([5, 3], gap="large")
 tab_cal, tab_ds, tab_tbl = right.tabs(
     ["⚙️ Axes & calibration", "📂 Datasets", "📋 Edit data"])
 
@@ -418,7 +424,7 @@ with left:
         zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5)
         panx = st.slider("Pan left ↔ right (%)", 0, 100, 50)
         pany = st.slider("Pan up ↕ down (%)", 0, 100, 50)
-        disp_w = st.slider("Image display width (px)", 400, 1400, 800, 50)
+        disp_w = st.slider("Image resolution (px wide)", 600, 2000, 1400, 100)
         msize = st.slider("Marker size", 0.5, 3.0, 1.0, 0.25)
 
     # zoomed view = crop of the original image, scaled to the display width
@@ -443,7 +449,11 @@ with left:
             X, Y = (px - box[0]) * sx, (py - box[1]) * sy
             draw.ellipse([X - R, Y - R, X + R, Y + R], fill=ds["color"], outline="white")
 
-    click = streamlit_image_coordinates(view, key=f"img-{file_id}")
+    try:  # stretch the image to fill the whole column
+        click = streamlit_image_coordinates(
+            view, key=f"img-{file_id}", use_column_width="always")
+    except TypeError:  # older versions of the component
+        click = streamlit_image_coordinates(view, key=f"img-{file_id}")
 
     st.markdown(
         "  ".join(f"<span style='color:{d['color']};font-size:1.3em'>●</span> "
