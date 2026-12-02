@@ -80,7 +80,16 @@ def cb_clear_points():
     touch()
 
 
+def cb_ask_delete():
+    st.session_state.confirm_delete_id = st.session_state.active_id
+
+
+def cb_cancel_delete():
+    st.session_state.confirm_delete_id = None
+
+
 def cb_delete_dataset():
+    st.session_state.confirm_delete_id = None
     st.session_state.datasets.remove(get_active())
     if st.session_state.datasets:
         st.session_state.active_id = st.session_state.datasets[0]["id"]
@@ -331,7 +340,14 @@ with tab_ds:
               disabled=not active["points"], use_container_width=True)
     d2.button("🧹 Clear points", on_click=cb_clear_points,
               disabled=not active["points"], use_container_width=True)
-    d3.button("🗑️ Delete", on_click=cb_delete_dataset, use_container_width=True)
+    d3.button("🗑️ Delete", on_click=cb_ask_delete, use_container_width=True)
+    if st.session_state.get("confirm_delete_id") == active["id"]:
+        st.warning(f"Delete **{active['name']}** and its "
+                   f"{len(active['points'])} point(s)? This can't be undone.")
+        y_col, n_col = st.columns(2)
+        y_col.button("Yes, delete", on_click=cb_delete_dataset, type="primary",
+                     use_container_width=True)
+        n_col.button("Cancel", on_click=cb_cancel_delete, use_container_width=True)
 
     st.divider()
     st.text_input("New dataset name (optional)", key="new_name",
