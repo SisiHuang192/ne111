@@ -104,6 +104,12 @@ def cb_reset_cal():
     st.session_state.cal_pts = []
 
 
+def cb_reset_view():
+    st.session_state.zoom_s = 1.0
+    st.session_state.panx_s = 50
+    st.session_state.pany_s = 50
+
+
 # ----------------------------------------------------------------------
 # Image + maths helpers
 # ----------------------------------------------------------------------
@@ -420,10 +426,15 @@ with left:
         st.success(f"**Step 3 · Digitize:** click along the curve to add points "
                    f"to **{active['name']}**.")
 
+    view_is_default = (st.session_state.get("zoom_s", 1.0) == 1.0
+                       and st.session_state.get("panx_s", 50) == 50
+                       and st.session_state.get("pany_s", 50) == 50)
+    st.button("🔍 Reset zoom (show full image)", on_click=cb_reset_view,
+              disabled=view_is_default)
     with st.expander("🔍 Zoom, pan & display options"):
-        zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5)
-        panx = st.slider("Pan left ↔ right (%)", 0, 100, 50)
-        pany = st.slider("Pan up ↕ down (%)", 0, 100, 50)
+        zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5, key="zoom_s")
+        panx = st.slider("Pan left ↔ right (%)", 0, 100, 50, key="panx_s")
+        pany = st.slider("Pan up ↕ down (%)", 0, 100, 50, key="pany_s")
         disp_w = st.slider("Image resolution (px wide)", 600, 2000, 1400, 100)
         msize = st.slider("Marker size", 0.5, 3.0, 1.0, 0.25)
 
