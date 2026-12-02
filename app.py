@@ -1,0 +1,463 @@
+"""NE111 Term Project - Plot Digitizer (single-file Streamlit app)
+
+Workflow:
+  1. Upload a graph image (sidebar).
+  2. Calibrate: click the origin, a point on the x-axis and a point on the
+     y-axis, then type in their real values.
+  3. Digitize: click along each curve. Use several datasets if needed.
+  4. Download the data as a CSV (sidebar). The table can be edited directly.
+"""
+
+import csv
+import html
+import io
+import math
+import os
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+from PIL import Image, ImageDraw, ImageOps
+from streamlit_image_coordinates import streamlit_image_coordinates
+
+st.set_page_config(page_title="Plot Digitizer", page_icon="📈", layout="wide",
+                   initial_sidebar_state="expanded")
+
+COLORS = ["#e41a1c", "#377eb8", "#4daf4a", "#984ea3",
+          "#ff7f00", "#a65628", "#f781bf", "#00bcd4"]
+CAL_NAMES = [("O", "Origin"), ("X", "X-axis point"), ("Y", "Y-axis point")]
+CAL_HINTS = [
+    "where the two axes meet, or any reference point whose x and y you know",
+    "any point on the x-axis line (type its x value on the right)",
+    "any point on the y-axis line (type its y value on the right)",
+]
+
+
+# ----------------------------------------------------------------------
+# State helpers
+# ----------------------------------------------------------------------
+def touch():
+    """Bump the table revision so the data editor is rebuilt from fresh data."""
+    st.session_state.table_rev = st.session_state.get("table_rev", 0) + 1
+
+
+def add_dataset(name=None):
+    i = st.session_state.next_id
+    st.session_state.next_id += 1
+    st.session_state.datasets.append({
+        "id": i,
+        "name": name or f"Dataset {i}",
+        "color": COLORS[(i - 1) % len(COLORS)],
+        "points": [],  # stored as ORIGINAL image pixel coordinates
+    })
+    st.session_state.active_id = i
+
+
+def reset_for_new_image():
+    st.session_state.cal_pts = []
+    st.session_state.datasets = []
+    st.session_state.next_id = 1
+    st.session_state.last_click = None
+    add_dataset()
+    touch()
+
+
+def get_active():
+    return next(d for d in st.session_state.datasets
+                if d["id"] == st.session_state.active_id)
+
+
+# button callbacks (run before the script reruns, so widget state is safe to edit)
+def cb_undo_point():
+    ds = get_active()
+    if ds["points"]:
+        ds["points"].pop()
+    touch()
+
+
+def cb_clear_points():
+    get_active()["points"] = []
+    touch()
+
+
+def cb_delete_dataset():
+    st.session_state.datasets.remove(get_active())
+    if st.session_state.datasets:
+        st.session_state.active_id = st.session_state.datasets[0]["id"]
+    else:
+        add_dataset()
+    touch()
+
+
+def cb_add_dataset():
+    add_dataset(st.session_state.new_name.strip() or None)
+    st.session_state.new_name = ""
+    touch()
+
+
+def cb_undo_cal():
+    if st.session_state.cal_pts:
+        st.session_state.cal_pts.pop()
+
+
+def cb_reset_cal():
+    st.session_state.cal_pts = []
+
+
+# ----------------------------------------------------------------------
+# Image + maths helpers
+# ----------------------------------------------------------------------
+@st.cache_data
+def load_image(data: bytes) -> Image.Image:
+    """Open png/jpg/gif/tiff, colour or greyscale, and return an RGB image."""
+    img = Image.open(io.BytesIO(data))  # multi-frame gif/tiff -> first frame
+    img = ImageOps.exif_transpose(img)
+    if img.mode.startswith("I") or img.mode == "F":  # 16-bit / float images
+        arr = np.array(img, dtype=float)
+        arr = (arr - arr.min()) / max(arr.max() - arr.min(), 1e-12) * 255
+        img = Image.fromarray(arr.astype(np.uint8))
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        img = img.convert("RGBA")
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(bg, img)  # transparent areas -> white
+    return img.convert("RGB")
+
+
+def make_converter(cal_pts, x1, x2, y1, y3, xlog, ylog):
+    """Return (convert, invert) or (None, None) if the calibration is unusable.
+
+    The three calibration pixels (origin o, x-axis point a, y-axis point b)
+    define a coordinate system that may be rotated or slightly skewed:
+        p - o = u*(a - o) + v*(b - o)
+    u is 0 at the origin and 1 at the x-axis point; v likewise for y.
+    u and v are then mapped to real values, linearly or logarithmically.
+    convert(pixel) -> (x, y);  invert(x, y) -> pixel (or None if invalid).
+    """
+    if len(cal_pts) < 3:
+        return None, None
+    o, a, b = (np.array(p, dtype=float) for p in cal_pts)
+    M = np.column_stack([a - o, b - o])
+    scale = np.linalg.norm(a - o) * np.linalg.norm(b - o)
+    if scale == 0 or abs(np.linalg.det(M)) < 0.05 * scale:  # points nearly in a line
+        return None, None
+    Minv = np.linalg.inv(M)
+
+    def fwd(t, lo, hi, log):
+        if log:
+            return 10 ** (math.log10(lo) + t * (math.log10(hi) - math.log10(lo)))
+        return lo + t * (hi - lo)
+
+    def rev(val, lo, hi, log):
+        if log:
+            if val <= 0:
+                return None
+            return (math.log10(val) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+        return (val - lo) / (hi - lo)
+
+    def convert(p):
+        u, v = Minv @ (np.array(p, dtype=float) - o)
+        return float(fwd(u, x1, x2, xlog)), float(fwd(v, y1, y3, ylog))
+
+    def invert(x, y):
+        u, v = rev(x, x1, x2, xlog), rev(y, y1, y3, ylog)
+        if u is None or v is None:
+            return None
+        pt = o + u * (a - o) + v * (b - o)
+        return (float(pt[0]), float(pt[1]))
+
+    return convert, invert
+
+
+def points_df(ds, convert):
+    rows = [convert(p) for p in ds["points"]]
+    return pd.DataFrame(rows, columns=["x", "y"], dtype=float)
+
+
+def apply_table_edit(ds, orig, edited, invert):
+    """Push edits made in the data table back into the dataset's pixel points.
+
+    Returns True if the dataset changed. Waits (returns False) while a newly
+    added row is still incomplete.
+    """
+    if edited[["x", "y"]].isna().any().any():
+        return False
+    new_pts = []
+    for idx, row in edited.iterrows():
+        if idx in orig.index and np.allclose(
+                [row["x"], row["y"]],
+                orig.loc[idx, ["x", "y"]].astype(float), rtol=1e-9, atol=0):
+            new_pts.append(ds["points"][orig.index.get_loc(idx)])  # unchanged row
+        else:
+            p = invert(float(row["x"]), float(row["y"]))
+            if p is not None:  # skips invalid values, e.g. log of a number <= 0
+                new_pts.append(p)
+    if new_pts != ds["points"]:
+        ds["points"] = new_pts
+        return True
+    return False
+
+
+def build_csv(datasets, convert, xlab, ylab):
+    """CSV: row 1 dataset names, row 2 axis labels, then x/y values."""
+    cols = [(ds["name"], [convert(p) for p in ds["points"]]) for ds in datasets]
+    nrows = max((len(pts) for _, pts in cols), default=0)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(sum(([name, ""] for name, _ in cols), []))
+    w.writerow([xlab, ylab] * len(cols))
+    for i in range(nrows):
+        row = []
+        for _, pts in cols:
+            if i < len(pts):
+                row += [f"{pts[i][0]:.6g}", f"{pts[i][1]:.6g}"]
+            else:
+                row += ["", ""]
+        w.writerow(row)
+    return buf.getvalue()
+
+
+# ----------------------------------------------------------------------
+# Page header + sidebar
+# ----------------------------------------------------------------------
+st.title("📈 Plot Digitizer")
+header = st.container()
+
+with st.sidebar:
+    st.header("📁 Image")
+    file = st.file_uploader("Upload a graph image",
+                            type=["png", "jpg", "jpeg", "gif", "tif", "tiff"])
+    dl_slot = st.container()
+    with st.expander("How to use", expanded=file is None):
+        st.markdown(
+            "1. **Upload** an image of a graph.\n"
+            "2. **Calibrate:** click the origin, a point on the x-axis, then a "
+            "point on the y-axis, and type in their real values.\n"
+            "3. **Digitize:** click along each curve. Add more datasets as needed.\n"
+            "4. **Download** the CSV. You can also edit the table directly."
+        )
+
+if file is None:
+    with header:
+        st.markdown("⬜ 1 Upload  →  ⬜ 2 Calibrate  →  ⬜ 3 Digitize  →  ⬜ 4 Download")
+    st.info("👈 Upload an image of a graph in the sidebar to get started. "
+            "PNG, JPG, GIF and TIFF (colour or greyscale) are supported.")
+    st.stop()
+
+file_id = f"{file.name}-{file.size}"
+if st.session_state.get("file_id") != file_id:
+    st.session_state.file_id = file_id
+    reset_for_new_image()
+
+img = load_image(file.getvalue())
+W, H = img.size
+
+datasets = st.session_state.datasets
+ids = [d["id"] for d in datasets]
+if st.session_state.get("active_id") not in ids:
+    st.session_state.active_id = ids[0]
+
+left, right = st.columns([3, 2], gap="large")
+tab_cal, tab_ds, tab_tbl = right.tabs(
+    ["⚙️ Axes & calibration", "📂 Datasets", "📋 Edit data"])
+
+# ----------------------------------------------------------------------
+# Right column, tab 1: axes + calibration
+# ----------------------------------------------------------------------
+with tab_cal:
+    st.markdown("**Axis labels & scales**")
+    c1, c2 = st.columns(2)
+    xlab = c1.text_input("X-axis label", value="x")
+    ylab = c2.text_input("Y-axis label", value="y")
+    xlog = c1.radio("X scale", ["Linear", "Log"], horizontal=True) == "Log"
+    ylog = c2.radio("Y scale", ["Linear", "Log"], horizontal=True) == "Log"
+
+    st.divider()
+    st.markdown("**Calibration**")
+    st.caption("Click 3 points on the image, in order, then enter their real "
+               "values below. The axes can be tilted: the 3 points are used to "
+               "correct for rotation.")
+    n_cal = len(st.session_state.cal_pts)
+    st.markdown("  ".join(
+        f"{'✅' if i < n_cal else '⬜'} {name}" for i, (_, name) in enumerate(CAL_NAMES)))
+    b1, b2 = st.columns(2)
+    b1.button("↩️ Undo last", on_click=cb_undo_cal, disabled=n_cal == 0,
+              use_container_width=True, key="undo_cal")
+    b2.button("🔄 Reset", on_click=cb_reset_cal, disabled=n_cal == 0,
+              use_container_width=True, key="reset_cal")
+
+    v1, v2 = st.columns(2)
+    x1 = v1.number_input("x at Origin", value=0.0, format="%g")
+    x2 = v2.number_input("x at X-axis point", value=1.0, format="%g")
+    y1 = v1.number_input("y at Origin", value=0.0, format="%g")
+    y3 = v2.number_input("y at Y-axis point", value=1.0, format="%g")
+
+errors = []
+if x1 == x2:
+    errors.append("The two x calibration values must be different.")
+if y1 == y3:
+    errors.append("The two y calibration values must be different.")
+if xlog and (x1 <= 0 or x2 <= 0):
+    errors.append("A log x-axis needs positive x calibration values.")
+if ylog and (y1 <= 0 or y3 <= 0):
+    errors.append("A log y-axis needs positive y calibration values.")
+
+convert, invert = (None, None) if errors else make_converter(
+    st.session_state.cal_pts, x1, x2, y1, y3, xlog, ylog)
+
+# ----------------------------------------------------------------------
+# Right column, tab 2: datasets
+# ----------------------------------------------------------------------
+with tab_ds:
+    st.selectbox(
+        "Active dataset (new clicks go here)", ids, key="active_id",
+        format_func=lambda i: next(d["name"] for d in datasets if d["id"] == i))
+    active = get_active()
+    active["name"] = st.text_input("Dataset name", value=active["name"],
+                                   key=f"name_{active['id']}")
+    d1, d2, d3 = st.columns(3)
+    d1.button("↩️ Undo point", on_click=cb_undo_point,
+              disabled=not active["points"], use_container_width=True)
+    d2.button("🧹 Clear points", on_click=cb_clear_points,
+              disabled=not active["points"], use_container_width=True)
+    d3.button("🗑️ Delete", on_click=cb_delete_dataset, use_container_width=True)
+
+    st.divider()
+    st.text_input("New dataset name (optional)", key="new_name",
+                  placeholder=f"Dataset {st.session_state.next_id}")
+    st.button("➕ Add new dataset", on_click=cb_add_dataset, type="primary",
+              use_container_width=True)
+
+    st.divider()
+    st.markdown("**All datasets**")
+    for d in datasets:
+        arrow = "▶ " if d["id"] == active["id"] else ""
+        st.markdown(
+            f"{arrow}<span style='color:{d['color']};font-size:1.3em'>●</span> "
+            f"{html.escape(d['name'])} — {len(d['points'])} point(s)",
+            unsafe_allow_html=True)
+
+active = get_active()
+
+# ----------------------------------------------------------------------
+# Right column, tab 3: editable table
+# ----------------------------------------------------------------------
+with tab_tbl:
+    if convert is None:
+        st.info("Finish calibration to see and edit the digitized data.")
+    else:
+        st.caption(
+            f"Editing **{active['name']}**. Change a value, add a row, or delete "
+            "rows (tick the row and press Delete). The marks on the image update "
+            "automatically. On a log axis, values must be positive.")
+        orig = points_df(active, convert)
+        edited = st.data_editor(
+            orig, key=f"editor-{active['id']}-{st.session_state.table_rev}",
+            num_rows="dynamic", use_container_width=True, hide_index=True,
+            column_config={
+                "x": st.column_config.NumberColumn(xlab or "x", format="%.6g"),
+                "y": st.column_config.NumberColumn(ylab or "y", format="%.6g"),
+            })
+        if apply_table_edit(active, orig, edited, invert):
+            touch()
+            st.rerun()
+        with st.expander("Full CSV preview (all datasets)"):
+            preview = build_csv(datasets, convert, xlab, ylab)
+            st.dataframe(pd.read_csv(io.StringIO(preview), header=None, dtype=str,
+                                     keep_default_na=False),
+                         use_container_width=True, hide_index=True)
+
+# ----------------------------------------------------------------------
+# Progress header + download button
+# ----------------------------------------------------------------------
+cal_pts = st.session_state.cal_pts
+total_pts = sum(len(d["points"]) for d in datasets)
+stage = 1 if convert is None else (2 if total_pts == 0 else 3)
+labels = ["1 Upload", "2 Calibrate", "3 Digitize", "4 Download"]
+parts = []
+for i, lab in enumerate(labels):
+    if i < stage:
+        parts.append(f"✅ {lab}")
+    elif i == stage:
+        parts.append(f"▶️ **{lab}**")
+    else:
+        parts.append(f"⬜ {lab}")
+with header:
+    st.markdown("  →  ".join(parts))
+
+with dl_slot:
+    if convert is not None and total_pts > 0:
+        stem = os.path.splitext(file.name)[0]
+        st.download_button("⬇️ Download CSV",
+                           build_csv(datasets, convert, xlab, ylab),
+                           file_name=f"{stem}_digitized.csv", mime="text/csv",
+                           type="primary", use_container_width=True)
+    else:
+        st.button("⬇️ Download CSV", disabled=True, use_container_width=True,
+                  help="Digitize at least one point first.")
+
+# ----------------------------------------------------------------------
+# Left column: instructions, zoom, image, clicks
+# ----------------------------------------------------------------------
+with left:
+    n_cal = len(cal_pts)
+    if n_cal < 3:
+        st.info(f"**Step 2 · Calibrate ({n_cal}/3):** click the "
+                f"**{CAL_NAMES[n_cal][1]}**: {CAL_HINTS[n_cal]}.")
+    elif errors:
+        for e in errors:
+            st.warning(e + " (see the Axes & calibration tab)")
+    elif convert is None:
+        st.error("The three calibration points are almost in a straight line. "
+                 "Press Reset in the calibration tab and pick an 'L' shape: the "
+                 "origin, one point on the x-axis and one on the y-axis.")
+    else:
+        st.success(f"**Step 3 · Digitize:** click along the curve to add points "
+                   f"to **{active['name']}**.")
+
+    with st.expander("🔍 Zoom, pan & display options"):
+        zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5)
+        panx = st.slider("Pan left ↔ right (%)", 0, 100, 50)
+        pany = st.slider("Pan up ↕ down (%)", 0, 100, 50)
+        disp_w = st.slider("Image display width (px)", 400, 1400, 800, 50)
+        msize = st.slider("Marker size", 0.5, 3.0, 1.0, 0.25)
+
+    # zoomed view = crop of the original image, scaled to the display width
+    cw, ch = W / zoom, H / zoom
+    lft = (W - cw) * panx / 100
+    top = (H - ch) * pany / 100
+    box = (round(lft), round(top), round(lft + cw), round(top + ch))
+    bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
+    view = img.crop(box).resize((disp_w, max(1, round(disp_w * bh / bw))))
+    sx, sy = view.width / bw, view.height / bh
+
+    # draw calibration marks + data points on the view (constant on-screen size)
+    draw = ImageDraw.Draw(view)
+    R = 5 * msize
+    for (px, py), (letter, _) in zip(cal_pts, CAL_NAMES):
+        X, Y = (px - box[0]) * sx, (py - box[1]) * sy
+        draw.line([X - 2 * R, Y, X + 2 * R, Y], fill="magenta", width=2)
+        draw.line([X, Y - 2 * R, X, Y + 2 * R], fill="magenta", width=2)
+        draw.text((X + R, Y + R), letter, fill="magenta")
+    for ds in datasets:
+        for px, py in ds["points"]:
+            X, Y = (px - box[0]) * sx, (py - box[1]) * sy
+            draw.ellipse([X - R, Y - R, X + R, Y + R], fill=ds["color"], outline="white")
+
+    click = streamlit_image_coordinates(view, key=f"img-{file_id}")
+
+    st.markdown(
+        "  ".join(f"<span style='color:{d['color']};font-size:1.3em'>●</span> "
+                  f"{html.escape(d['name'])}" for d in datasets),
+        unsafe_allow_html=True)
+
+    if click is not None and click != st.session_state.last_click:
+        st.session_state.last_click = click
+        # convert the clicked (displayed) pixel back to original image pixels
+        px = box[0] + click["x"] * bw / click["width"]
+        py = box[1] + click["y"] * bh / click["height"]
+        if len(cal_pts) < 3:
+            cal_pts.append((px, py))
+        elif convert is not None:
+            active["points"].append((px, py))
+            touch()
+        st.rerun()
