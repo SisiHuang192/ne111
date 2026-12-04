@@ -119,6 +119,19 @@ def cb_reset_view():
     st.session_state.pany_s = 50
 
 
+def cb_zoom(delta):
+    z = min(10.0, max(1.0, st.session_state.get("zoom_s", 1.0) + delta))
+    st.session_state.zoom_s = z
+    if z == 1.0:  # nothing to pan at full view
+        st.session_state.panx_s = 50
+        st.session_state.pany_s = 50
+
+
+def cb_pan(dx, dy):
+    st.session_state.panx_s = int(min(100, max(0, st.session_state.get("panx_s", 50) + dx)))
+    st.session_state.pany_s = int(min(100, max(0, st.session_state.get("pany_s", 50) + dy)))
+
+
 # ----------------------------------------------------------------------
 # Image + maths helpers
 # ----------------------------------------------------------------------
@@ -462,50 +475,70 @@ with left:
         st.success(f"**Step 3 · Digitize:** click along the curve to add points "
                    f"to **{active['name']}**.")
 
-    view_is_default = (st.session_state.get("zoom_s", 1.0) == 1.0
-                       and st.session_state.get("panx_s", 50) == 50
-                       and st.session_state.get("pany_s", 50) == 50)
-    st.button("🔍 Reset zoom (show full image)", on_click=cb_reset_view,
-              disabled=view_is_default)
-    with st.expander("🔍 Zoom, pan & display options"):
-        zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5, key="zoom_s")
+    # page order: zoom toolbar, image, display options (widgets are filled in the
+    # order they are needed, the containers fix where they appear on the page)
+    tools = st.container()
+    img_area = st.container()
+    opts_box = st.expander("⚙️ Display options & fine zoom/pan")
+
+    with opts_box:
+        zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.25, key="zoom_s")
         panx = st.slider("Pan left ↔ right (%)", 0, 100, 50, key="panx_s")
         pany = st.slider("Pan up ↕ down (%)", 0, 100, 50, key="pany_s")
         disp_w = st.slider("Image resolution (px wide)", 600, 2000, 1100, 100)
         msize = st.slider("Marker size", 0.5, 3.0, 1.0, 0.25)
 
-    # zoomed view = crop of the original image, scaled to the display width
-    cw, ch = W / zoom, H / zoom
-    lft = (W - cw) * panx / 100
-    top = (H - ch) * pany / 100
-    box = (round(lft), round(top), round(lft + cw), round(top + ch))
-    bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
-    view = img.crop(box).resize((disp_w, max(1, round(disp_w * bh / bw))))
-    sx, sy = view.width / bw, view.height / bh
+    view_is_default = zoom == 1.0 and panx == 50 and pany == 50
+    with tools:
+        t = st.columns([1, 1, 1, 1, 1, 1, 1.6])
+        t[0].button("🔍＋", key="z_in", on_click=cb_zoom, args=(0.5,),
+                    disabled=zoom >= 10, use_container_width=True, help="Zoom in")
+        t[1].button("🔍－", key="z_out", on_click=cb_zoom, args=(-0.5,),
+                    disabled=zoom <= 1, use_container_width=True, help="Zoom out")
+        t[2].button("◀", key="p_l", on_click=cb_pan, args=(-15, 0),
+                    disabled=zoom <= 1, use_container_width=True, help="Pan left")
+        t[3].button("▲", key="p_u", on_click=cb_pan, args=(0, -15),
+                    disabled=zoom <= 1, use_container_width=True, help="Pan up")
+        t[4].button("▼", key="p_d", on_click=cb_pan, args=(0, 15),
+                    disabled=zoom <= 1, use_container_width=True, help="Pan down")
+        t[5].button("▶", key="p_r", on_click=cb_pan, args=(15, 0),
+                    disabled=zoom <= 1, use_container_width=True, help="Pan right")
+        t[6].button("⟲ Full image", key="z_reset", on_click=cb_reset_view,
+                    disabled=view_is_default, use_container_width=True)
 
-    # draw calibration marks + data points on the view (constant on-screen size)
-    draw = ImageDraw.Draw(view)
-    R = 5 * msize
-    for (px, py), (letter, _) in zip(cal_pts, CAL_NAMES):
-        X, Y = (px - box[0]) * sx, (py - box[1]) * sy
-        draw.line([X - 2 * R, Y, X + 2 * R, Y], fill="magenta", width=2)
-        draw.line([X, Y - 2 * R, X, Y + 2 * R], fill="magenta", width=2)
-        draw.text((X + R, Y + R), letter, fill="magenta")
-    for ds in datasets:
-        for px, py in ds["points"]:
+    with img_area:
+        # zoomed view = crop of the original image, scaled to the display width
+        cw, ch = W / zoom, H / zoom
+        lft = (W - cw) * panx / 100
+        top = (H - ch) * pany / 100
+        box = (round(lft), round(top), round(lft + cw), round(top + ch))
+        bw, bh = max(1, box[2] - box[0]), max(1, box[3] - box[1])
+        view = img.crop(box).resize((disp_w, max(1, round(disp_w * bh / bw))))
+        sx, sy = view.width / bw, view.height / bh
+
+        # draw calibration marks + data points on the view (constant on-screen size)
+        draw = ImageDraw.Draw(view)
+        R = 5 * msize
+        for (px, py), (letter, _) in zip(cal_pts, CAL_NAMES):
             X, Y = (px - box[0]) * sx, (py - box[1]) * sy
-            draw.ellipse([X - R, Y - R, X + R, Y + R], fill=ds["color"], outline="white")
+            draw.line([X - 2 * R, Y, X + 2 * R, Y], fill="magenta", width=2)
+            draw.line([X, Y - 2 * R, X, Y + 2 * R], fill="magenta", width=2)
+            draw.text((X + R, Y + R), letter, fill="magenta")
+        for ds in datasets:
+            for px, py in ds["points"]:
+                X, Y = (px - box[0]) * sx, (py - box[1]) * sy
+                draw.ellipse([X - R, Y - R, X + R, Y + R], fill=ds["color"], outline="white")
 
-    # remember how this view maps to the original image, to decode the next click
-    st.session_state.last_view = {"file_id": file_id, "box": box, "bw": bw, "bh": bh}
+        # remember how this view maps to the original image, to decode the next click
+        st.session_state.last_view = {"file_id": file_id, "box": box, "bw": bw, "bh": bh}
 
-    try:  # stretch the image to fill the whole column
-        streamlit_image_coordinates(
-            view, key=f"img-{file_id}", use_column_width="always")
-    except TypeError:  # older versions of the component
-        streamlit_image_coordinates(view, key=f"img-{file_id}")
+        try:  # stretch the image to fill the whole column
+            streamlit_image_coordinates(
+                view, key=f"img-{file_id}", use_column_width="always")
+        except TypeError:  # older versions of the component
+            streamlit_image_coordinates(view, key=f"img-{file_id}")
 
-    st.markdown(
-        "  ".join(f"<span style='color:{d['color']};font-size:1.3em'>●</span> "
-                  f"{html.escape(d['name'])}" for d in datasets),
-        unsafe_allow_html=True)
+        st.markdown(
+            "  ".join(f"<span style='color:{d['color']};font-size:1.3em'>●</span> "
+                      f"{html.escape(d['name'])}" for d in datasets),
+            unsafe_allow_html=True)
