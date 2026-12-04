@@ -320,9 +320,9 @@ with tab_cal:
     st.markdown("  ".join(
         f"{'✅' if i < n_cal else '⬜'} {name}" for i, (_, name) in enumerate(CAL_NAMES)))
     b1, b2 = st.columns(2)
-    b1.button("↩️ Undo last", on_click=cb_undo_cal, disabled=n_cal == 0,
+    b1.button("↩️ Undo calibration point", on_click=cb_undo_cal, disabled=n_cal == 0,
               use_container_width=True, key="undo_cal")
-    b2.button("🔄 Reset", on_click=cb_reset_cal, disabled=n_cal == 0,
+    b2.button("🔄 Reset calibration", on_click=cb_reset_cal, disabled=n_cal == 0,
               use_container_width=True, key="reset_cal")
 
     v1, v2 = st.columns(2)
@@ -480,6 +480,16 @@ with left:
 
     view_is_default = zoom == 1.0 and panx == 50 and pany == 50
     with tools:
+        # one undo button right next to the graph (works on whatever you clicked last)
+        undo_col, _ = st.columns([3, 2])
+        if n_cal < 3:
+            undo_col.button("↩️ Undo calibration point", key="undo_cal_img",
+                            on_click=cb_undo_cal, disabled=n_cal == 0,
+                            use_container_width=True)
+        else:
+            undo_col.button(f"↩️ Undo last point in {active['name']}",
+                            key="undo_pt_img", on_click=cb_undo_point,
+                            disabled=not active["points"], use_container_width=True)
         t = st.columns([1, 1, 1, 1, 1, 1, 1.6])
         t[0].button("🔍＋", key="z_in", on_click=cb_zoom, args=(0.5,),
                     disabled=zoom >= 10, use_container_width=True, help="Zoom in")
