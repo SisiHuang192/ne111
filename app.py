@@ -1,3 +1,13 @@
+"""NE111 Term Project - Plot Digitizer (single-file Streamlit app)
+
+Workflow:
+  1. Upload a graph image (sidebar).
+  2. Calibrate: click the origin, a point on the x-axis and a point on the
+     y-axis, then type in their real values.
+  3. Digitize: click along each curve. Use several datasets if needed.
+  4. Download the data as a CSV (sidebar). The table can be edited directly.
+"""
+
 import csv
 import html
 import io
@@ -112,7 +122,7 @@ def cb_reset_view():
 # ----------------------------------------------------------------------
 # Image + maths helpers
 # ----------------------------------------------------------------------
-@st.cache_data
+@st.cache_resource(show_spinner=False)
 def load_image(data: bytes) -> Image.Image:
     """Open png/jpg/gif/tiff, colour or greyscale, and return an RGB image."""
     img = Image.open(io.BytesIO(data))  # multi-frame gif/tiff -> first frame
@@ -264,6 +274,22 @@ ids = [d["id"] for d in datasets]
 if st.session_state.get("active_id") not in ids:
     st.session_state.active_id = ids[0]
 
+# --- Handle the click made on the previous run (before anything is drawn, so
+# the page only needs ONE script run per click instead of two). ---
+pending_point = None
+_click = st.session_state.get(f"img-{file_id}")
+_view = st.session_state.get("last_view")
+if (_click is not None and _click != st.session_state.last_click
+        and _view is not None and _view["file_id"] == file_id):
+    st.session_state.last_click = _click
+    # convert the clicked (displayed) pixel back to original image pixels
+    _px = _view["box"][0] + _click["x"] * _view["bw"] / _click["width"]
+    _py = _view["box"][1] + _click["y"] * _view["bh"] / _click["height"]
+    if len(st.session_state.cal_pts) < 3:
+        st.session_state.cal_pts.append((_px, _py))  # calibration click
+    else:
+        pending_point = (_px, _py)  # data click, added once calibration is checked
+
 if wide:
     left, right = st.container(), st.container()  # image on top, controls below
 else:
@@ -314,6 +340,10 @@ if ylog and (y1 <= 0 or y3 <= 0):
 
 convert, invert = (None, None) if errors else make_converter(
     st.session_state.cal_pts, x1, x2, y1, y3, xlog, ylog)
+
+if pending_point is not None and convert is not None:
+    get_active()["points"].append(pending_point)
+    touch()
 
 # ----------------------------------------------------------------------
 # Right column, tab 2: datasets
@@ -441,7 +471,7 @@ with left:
         zoom = st.slider("Zoom", 1.0, 10.0, 1.0, 0.5, key="zoom_s")
         panx = st.slider("Pan left ↔ right (%)", 0, 100, 50, key="panx_s")
         pany = st.slider("Pan up ↕ down (%)", 0, 100, 50, key="pany_s")
-        disp_w = st.slider("Image resolution (px wide)", 600, 2000, 1400, 100)
+        disp_w = st.slider("Image resolution (px wide)", 600, 2000, 1100, 100)
         msize = st.slider("Marker size", 0.5, 3.0, 1.0, 0.25)
 
     # zoomed view = crop of the original image, scaled to the display width
@@ -466,25 +496,16 @@ with left:
             X, Y = (px - box[0]) * sx, (py - box[1]) * sy
             draw.ellipse([X - R, Y - R, X + R, Y + R], fill=ds["color"], outline="white")
 
+    # remember how this view maps to the original image, to decode the next click
+    st.session_state.last_view = {"file_id": file_id, "box": box, "bw": bw, "bh": bh}
+
     try:  # stretch the image to fill the whole column
-        click = streamlit_image_coordinates(
+        streamlit_image_coordinates(
             view, key=f"img-{file_id}", use_column_width="always")
     except TypeError:  # older versions of the component
-        click = streamlit_image_coordinates(view, key=f"img-{file_id}")
+        streamlit_image_coordinates(view, key=f"img-{file_id}")
 
     st.markdown(
         "  ".join(f"<span style='color:{d['color']};font-size:1.3em'>●</span> "
                   f"{html.escape(d['name'])}" for d in datasets),
         unsafe_allow_html=True)
-
-    if click is not None and click != st.session_state.last_click:
-        st.session_state.last_click = click
-        # convert the clicked (displayed) pixel back to original image pixels
-        px = box[0] + click["x"] * bw / click["width"]
-        py = box[1] + click["y"] * bh / click["height"]
-        if len(cal_pts) < 3:
-            cal_pts.append((px, py))
-        elif convert is not None:
-            active["points"].append((px, py))
-            touch()
-        st.rerun()
