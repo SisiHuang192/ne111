@@ -1,13 +1,3 @@
-"""NE111 Term Project - Plot Digitizer (single-file Streamlit app)
-
-Workflow:
-  1. Upload a graph image (sidebar).
-  2. Calibrate: click the origin, a point on the x-axis and a point on the
-     y-axis, then type in their real values.
-  3. Digitize: click along each curve. Use several datasets if needed.
-  4. Download the data as a CSV (sidebar). The table can be edited directly.
-"""
-
 import csv
 import html
 import io
