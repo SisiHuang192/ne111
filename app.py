@@ -17,9 +17,11 @@ COLORS = ["#e41a1c", "#377eb8", "#4daf4a", "#984ea3",
           "#ff7f00", "#a65628", "#f781bf", "#00bcd4"]
 CAL_NAMES = [("O", "Origin"), ("X", "X-axis point"), ("Y", "Y-axis point")]
 CAL_HINTS = [
-    "where the two axes meet, or any reference point whose x and y you know",
-    "any point on the x-axis line (type its x value on the right)",
-    "any point on the y-axis line (type its y value on the right)",
+    "the bottom-left of the plot, or any reference point whose x and y you know",
+    "a point on the x-axis line, as FAR from the origin as you can, e.g. the far "
+    "right end (type its x value on the right)",
+    "a point on the y-axis line, as FAR from the origin as you can, e.g. the top "
+    "end (type its y value on the right)",
 ]
 
 
@@ -315,7 +317,8 @@ with tab_cal:
     st.markdown("**Calibration**")
     st.caption("Click 3 points on the image, in order, then enter their real "
                "values below. The axes can be tilted: the 3 points are used to "
-               "correct for rotation.")
+               "correct for rotation. **Tip:** the further apart the points "
+               "are, the more accurate your data will be (especially on log axes).")
     n_cal = len(st.session_state.cal_pts)
     st.markdown("  ".join(
         f"{'✅' if i < n_cal else '⬜'} {name}" for i, (_, name) in enumerate(CAL_NAMES)))
@@ -464,6 +467,19 @@ with left:
     else:
         st.success(f"**Step 3 · Digitize:** click along the curve to add points "
                    f"to **{active['name']}**.")
+        _o, _a, _b = (np.array(pt, dtype=float) for pt in cal_pts)
+        short = []
+        if np.linalg.norm(_a - _o) < 0.4 * W:
+            short.append("x")
+        if np.linalg.norm(_b - _o) < 0.4 * H:
+            short.append("y")
+        if short:
+            st.warning(
+                f"Your {' and '.join(short)} calibration points are close together, "
+                "so small click errors get magnified across the rest of the plot "
+                "(a lot on a log axis). For better accuracy, press **Reset "
+                "calibration** and pick points near opposite ends of the axis. "
+                "Zooming in first helps you click precisely.")
 
     # page order: zoom toolbar, image, display options (widgets are filled in the
     # order they are needed, the containers fix where they appear on the page)
